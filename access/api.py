@@ -9,15 +9,17 @@ from accounts.access.bodycode import operator_site
 from accounts.models import CustomUser, Site, SiteLinks
 from certifications.models import Certification, CertificationResponse
 from core.permissions import SupervisorOnly, platformAdminOnly
-from scheduling.models import Schedule
+from scheduling.models import Schedule, ScheduleLinks
 
 from .models import AttendanceRecord
 from .schema import (
     AttendanceRecordSchema,
     AttendanceRecordSchemaIn,
+    LateArrivalSchema,
     LiveBoardSchema,
     ManualAttendanceRecordSchema,
     MessageSchema,
+    OvertimeSchema,
 )
 
 router = Router(tags=["Access Record"])
@@ -218,3 +220,94 @@ def manual_clockout(request, site_id: UUID, payload: ManualAttendanceRecordSchem
         record.save(update_fields=["exited_at", "closed_by", "close_reason"])
 
     return 200, record
+
+@router.get(
+    "/sites/{site_id}/late-arrivals",
+    response={200: list[LateArrivalSchema], 404: MessageSchema},
+    auth=[SupervisorOnly(), platformAdminOnly()],
+)
+def late_arrivals(request, site_id: UUID):
+    operator = request.user
+
+    site = operator_site(operator, site_id)
+    if site is None:
+        return 404, {"message": "Site not found"}
+
+    now = timezone.now()
+    grace = timedelta(minutes=10)
+
+    started_shifts = Schedule.objects.filter(
+        site=site,
+        is_active=True,
+        start_time__lte=now - grace,
+        end_time__gte=now,
+    )
+
+    on_site = AttendanceRecord.objects.filter(
+        site=site, exited_at__isnull=True
+    ).values_list("user_id", flat=True)
+
+    late = (
+        ScheduleLinks.objects.filter(schedule__in=started_shifts)
+        .exclude(user_id__in=on_site)
+        .select_related("user", "schedule")
+        .order_by("schedule__start_time", "user__name")
+    )
+
+    return 200, late
+
+@router.get(
+    "/sites/{site_id}/overtime",
+    response={200: list[OvertimeSchema], 404: MessageSchema},
+    auth=[SupervisorOnly(), platformAdminOnly()],
+)
+def overtime_warnings(request, site_id: UUID):
+    operator = request.user
+
+    site = operator_site(operator, site_id)
+    if site is None:
+        return 404, {"message": "Site not found"}
+
+    now = timezone.now()
+    warning_window = timedelta(minutes=30)
+    early_allowance = timedelta(minutes=30)
+
+    inside = AttendanceRecord.objects.filter(
+        site=site, exited_at__isnull=True
+    ).select_related("user")
+
+    rows = []
+    for record in inside:
+        shift = (
+            Schedule.objects.filter(
+                site=site,
+                is_active=True,
+                assignments__user=record.user,
+                start_time__lte=record.entered_at + early_allowance,
+                end_time__gte=record.entered_at,
+            )
+            .order_by("start_time")
+            .first()
+        )
+        if shift is None:
+            continue
+
+        if shift.end_time <= now:
+            status = "OVERTIME"
+            minutes = int((now - shift.end_time).total_seconds() // 60)
+        elif shift.end_time <= now + warning_window:
+            status = "ENDING_SOON"
+            minutes = int((shift.end_time - now).total_seconds() // 60)
+        else:
+            continue
+
+        rows.append({
+            "worker_name": record.user.name,
+            "employee_id": record.user.employee_id,
+            "shift_end": shift.end_time,
+            "status": status,
+            "minutes": minutes,
+        })
+
+    rows.sort(key=lambda row: row["shift_end"])
+    return 200, rows

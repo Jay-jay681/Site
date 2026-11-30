@@ -85,7 +85,7 @@ class CustomUser(AbstractBaseUser,  PermissionsMixin):
     
     # main fields
     name = models.CharField(max_length=120)
-    email =  models.EmailField(max_length=100)
+    email = models.EmailField(max_length=100, null=True, blank=True)
     phone = models.CharField(max_length=16, validators=[phone_validator] , unique=True)
     
     # also basics
@@ -198,7 +198,7 @@ class Invitation(models.Model):
     
     # MAIN ONE
     name = models.CharField(max_length=120)
-    email =  models.EmailField(max_length=100,null=True, blank=True)
+    email = models.EmailField(max_length=100, null=True, blank=True)
     phone = models.CharField(max_length=16, validators=[phone_validator])
     
     # INVITEE DETAILS
