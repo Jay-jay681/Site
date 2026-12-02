@@ -1,4 +1,5 @@
 from datetime import datetime
+from django.utils import timezone
 from typing import Optional
 from uuid import UUID
 
@@ -42,3 +43,38 @@ class ManualAttendanceRecordSchema(Schema):
     employee_id: str
     exited_at: datetime
     close_reason: str
+    
+    
+class LateArrivalSchema(Schema):
+    worker_name: str
+    employee_id: str
+    shift_name: str
+    shift_start: datetime
+    minutes_late: int
+
+    @staticmethod
+    def resolve_worker_name(obj):
+        return obj.user.name
+
+    @staticmethod
+    def resolve_employee_id(obj):
+        return obj.user.employee_id
+
+    @staticmethod
+    def resolve_shift_name(obj):
+        return obj.schedule.name
+
+    @staticmethod
+    def resolve_shift_start(obj):
+        return obj.schedule.start_time
+
+    @staticmethod
+    def resolve_minutes_late(obj):
+        return int((timezone.now() - obj.schedule.start_time).total_seconds() // 60)
+    
+class OvertimeSchema(Schema):
+    worker_name: str
+    employee_id: str
+    status: str
+    shift_end: datetime
+    minutes_overtime: int

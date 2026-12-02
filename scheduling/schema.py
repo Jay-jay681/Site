@@ -63,3 +63,29 @@ class scheduleLinksSchemaOut(Schema):
     def resolve_assigned_by(obj):
         return obj.assigned_by.name
     
+class SwapRequestSchemaIn(Schema):
+    to_user_id: UUID
+    note: str = ""
+    
+
+class SwapRequestSchemaOut(Schema):
+    id: UUID
+    from_user: str
+    to_user: str
+    schedule: str
+    status: str
+    note: str
+
+    @staticmethod
+    def resolve_from_user(obj):
+        return obj.from_user.name
+
+    @staticmethod
+    def resolve_to_user(obj):
+        return obj.to_user.name
+
+    @staticmethod
+    def resolve_schedule(obj):
+        return obj.schedule.name
+    
+    

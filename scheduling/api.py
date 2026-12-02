@@ -1,4 +1,7 @@
-
+from accounts.access.bodycode import operator_site
+from core.permissions import SupervisorOnly
+from datetime import timedelta
+from tracemalloc import start
 from uuid import UUID
 
 from django.db import transaction ,IntegrityError
@@ -7,11 +10,15 @@ from ninja import Router
 
 
 from accounts.access.bodycode import operator_site
-from accounts.models import CustomUser
+from accounts.models import CustomUser, Role, SiteLinks
 from core.permissions import WorkerOnly, siteadminOnly , platformAdminOnly
-from .models import Schedule, ScheduleLinks
-from .schema import ScheduleLinksSchemaIn, ScheduleSchemaIn, mySchedule,ScheduleSchemaOut, MessageSchema, scheduleLinksSchemaOut
+from .models import Schedule, ScheduleLinks, SwapRequest
+from .schema import SwapRequestSchemaOut, SwapRequestSchemaIn, ScheduleLinksSchemaIn, ScheduleSchemaIn, mySchedule,ScheduleSchemaOut, MessageSchema, scheduleLinksSchemaOut
+from access.models import AttendanceRecord
+from django.utils import timezone
 
+from notifications.models import Notification
+from notifications.services import notify, notify_many
 
 router = Router(tags=["Scheduling"])
 
@@ -27,10 +34,7 @@ def create_schedule(request, payload: ScheduleSchemaIn , site_id: UUID):
         return 400, {"message": "User is not authorized to create a schedule"}
     if user.organisation is None:
         return 400, {"message": "User does not belong to an organisation"}
-    
-    if payload.start_time > timezone.now():
-        return 400, {"message": "Start time must be in the past"}
-    
+
     if payload.start_time >= payload.end_time:
         return 400, {"message": "Start time must be before end time"}
 
@@ -66,6 +70,15 @@ def create_schedule_for_user(request, payload: ScheduleLinksSchemaIn, schedule_i
     if worker is None:
         return 404, {"message": "Worker not found"}
 
+    overlapping = Schedule.objects.filter(
+        assignments__user=worker,
+        is_active=True,
+        start_time__lt=schedule.end_time,
+        end_time__gt=schedule.start_time,
+    ).exclude(id=schedule.id).exists()
+
+    if overlapping:
+        return 400, {"message": "Worker already has an overlapping shift"}
     try:
         with transaction.atomic():
             assignment = ScheduleLinks.objects.create(
@@ -73,8 +86,18 @@ def create_schedule_for_user(request, payload: ScheduleLinksSchemaIn, schedule_i
                 user=worker,
                 assigned_by=user,
             )
+            
     except IntegrityError:
         return 400, {"message": "Worker is already assigned to this shift"}
+
+    start = timezone.localtime(schedule.start_time)
+    
+    notify(
+        user=worker,
+        type=Notification.types.SHIFT_ASSIGNED,
+        title="New shift assigned",
+        message=f"You're on {schedule.name} at {schedule.site.name}, {start:%a %d %b, %H:%M}.",
+    )
 
     return 201, assignment
 
@@ -137,8 +160,306 @@ def delete_schedule(request, schedule_id: UUID):
 
     schedule.is_active = False
     schedule.save(update_fields=["is_active"])
+    
+       
+    workers = [link.user for link in schedule.assignments.select_related("user")]
+
+    schedule.is_active = False
+    schedule.save(update_fields=["is_active"])
+
+    start = timezone.localtime(schedule.start_time)
+    notify_many(
+        users=workers,
+        type=Notification.types.SHIFT_CANCELLED,
+        title="Shift cancelled",
+        message=f"Your shift {schedule.name} at {schedule.site.name} on {start:%a %d %b, %H:%M} has been cancelled.",
+    )
 
     return 200, {"message": "Schedule cancelled successfully"}
-#  "access": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiI1MGUwMmEzNS1hZTdkLTQyYzAtODE3NC0xY2FmNTVkNGYzNmYiLCJ0b2tlbl90eXBlIjoiYWNjZXNzIiwidmVyIjowLCJpYXQiOjE3OTM2NjI4ODYsImV4cCI6MTc5NDU2Mjg4Nn0.tLQ-IZpKZhGiqGtsTrEzNgqit0bhFAo5NlVy7ESG7NE"
+
+    return 200, {"message": "Schedule cancelled successfully"}
+
+@router.post("/shifts/{schedule_id}/swap-request", response={201: SwapRequestSchemaOut, 400: MessageSchema, 404: MessageSchema}, auth=[WorkerOnly()])
+def swap_shift(request, payload:SwapRequestSchemaIn, schedule_id:UUID):
+    user = request.auth
+
+    schedule = Schedule.objects.filter(
+        id=schedule_id, is_active=True
+    ).first()
+    if schedule is None:
+        return 404, {"message": "Schedule not found"}
+
+    assignment = ScheduleLinks.objects.filter(schedule=schedule, user=user).first()
+    if assignment is None:
+        return 404, {"message": "You are not assigned to this shift"}
+
+    if schedule.start_time <= timezone.now():
+        return 400, {"message": "This shift has already started and can't be swapped"}
+    
+    other_user = CustomUser.objects.filter(id=payload.to_user_id, organisation=user.organisation, is_active=True).first()
+    if other_user is None:
+        return 404, {"message": "The user you want to swap with was not found or is not active."}
+
+    if other_user == user:
+        return 400, {"message": "You can't swap a shift with yourself"}
+
+    if not SiteLinks.objects.filter(user=other_user, site=schedule.site, is_active=True).exists():
+        return 400, {"message": f"{other_user.name} doesn't work at {schedule.site.name}"}
+    
+    clash = Schedule.objects.filter(
+        assignments__user=other_user,
+        is_active=True,
+        start_time__lt=schedule.end_time,
+        end_time__gt=schedule.start_time,
+    ).exists()
+    if clash:
+        return 400, {"message": f"{other_user.name} already has a shift at that time"}
+    
+    existing_request = SwapRequest.objects.filter(
+        schedule=schedule, from_user=user, status=SwapRequest.Status.REQUESTED
+    ).first()
+    if existing_request:
+        return 400, {"message": "You already have a pending swap request for this shift"}
+
+    
+    try:
+        with transaction.atomic():
+            swap_request = SwapRequest.objects.create(
+                schedule=schedule,
+                from_user=user,
+                to_user=other_user,
+                note=payload.note,
+            )
+    except IntegrityError:
+        return 400, {"message": "You already have an open swap request for this shift"}
+
+    start = timezone.localtime(schedule.start_time)
+    notify(
+        user=other_user,
+        type=Notification.types.SWAP_REQUEST,
+        title="Shift swap request",
+        message=f"{user.name} asked you to cover {schedule.name} at {schedule.site.name} on {start:%a %d %b, %H:%M}.",
+    )
+
+    return 201, swap_request
+
+@router.post(
+    "/shifts/{swap_request_id}/accept",
+    response={200: SwapRequestSchemaOut, 400: MessageSchema, 404: MessageSchema},
+    auth=[WorkerOnly()],
+)
+def accept_swap_request(request, swap_request_id: UUID):
+    user = request.auth
+
+    with transaction.atomic():
+        swap_request = (
+            SwapRequest.objects.select_for_update()
+            .filter(id=swap_request_id, to_user=user)
+            .first()
+        )
+        if swap_request is None:
+            return 404, {"message": "Swap request not found"}
+
+        if not swap_request.can_move_to(SwapRequest.Status.ACCEPTED):
+            return 400, {"message": "This swap request is no longer open"}
+
+        schedule = swap_request.schedule
+        if not schedule.is_active or schedule.start_time <= timezone.now():
+            return 400, {"message": "This shift has already started or was cancelled"}
+
+        clash = (
+            Schedule.objects.filter(
+                assignments__user=user,
+                is_active=True,
+                start_time__lt=schedule.end_time,
+                end_time__gt=schedule.start_time,
+            )
+            .exclude(id=schedule.id)
+            .exists()
+        )
+        if clash:
+            return 400, {"message": "You already have a shift at that time"}
+
+        swap_request.status = SwapRequest.Status.ACCEPTED
+        swap_request.save(update_fields=["status", "updated_at"])
+
+    start = timezone.localtime(schedule.start_time)
+
+    notify(
+        user=swap_request.from_user,
+        type=Notification.types.SWAP_ACCEPTED,
+        title="Swap accepted",
+        message=f"{user.name} agreed to cover {schedule.name} on {start:%a %d %b, %H:%M}. Waiting for a supervisor to approve.",
+    )
+
+    approver_ids = SiteLinks.objects.filter(
+        site=schedule.site,
+        roles__in=[Role.SUPERVISORS, Role.SITEADMIN],
+        is_active=True,
+    ).values_list("user_id", flat=True)
+
+    approvers = CustomUser.objects.filter(id__in=approver_ids, is_active=True)
+
+    notify_many(
+        users=approvers,
+        type=Notification.types.SWAP_AWAITING_APPROVAL,
+        title="Swap waiting for approval",
+        message=f"{swap_request.from_user.name} and {user.name} agreed to swap {schedule.name} on {start:%a %d %b, %H:%M}. Please approve or reject.",
+    )
+
+    return 200, swap_request
+
+@router.post(
+    "/shifts/{swap_request_id}/decline",
+    response={200: SwapRequestSchemaOut, 400: MessageSchema, 404: MessageSchema},
+    auth=[WorkerOnly()],
+)
+def decline_swap_request(request, swap_request_id: UUID):
+    user = request.auth
+
+    with transaction.atomic():
+        swap_request = (
+            SwapRequest.objects.select_for_update()
+            .filter(id=swap_request_id, to_user=user)
+            .first()
+        )
+        if swap_request is None:
+            return 404, {"message": "Swap request not found"}
+
+        if not swap_request.can_move_to(SwapRequest.Status.DECLINED):
+            return 400, {"message": "This swap request is no longer open"}
+
+        swap_request.status = SwapRequest.Status.DECLINED
+        swap_request.save(update_fields=["status", "updated_at"])
+
+    schedule = swap_request.schedule
+    start = timezone.localtime(schedule.start_time)
+
+    notify(
+        user=swap_request.from_user,
+        type=Notification.types.SWAP_DECLINED,
+        title="Swap declined",
+        message=f"{user.name} can't cover {schedule.name} on {start:%a %d %b, %H:%M}. You can ask someone else.",
+    )
+
+    return 200, swap_request
+
+
+@router.post(
+    "/shifts/{swap_request_id}/approve",
+    response={200: SwapRequestSchemaOut, 400: MessageSchema, 404: MessageSchema},
+    auth=[SupervisorOnly()],
+)
+def approve_swap_request(request, swap_request_id: UUID):
+    user = request.auth
+
+    with transaction.atomic():
+        swap_request = (
+            SwapRequest.objects.select_for_update()
+            .filter(id=swap_request_id)
+            .first()
+        )
+        if swap_request is None:
+            return 404, {"message": "Swap request not found"}
+
+        schedule = swap_request.schedule
+        if operator_site(user, schedule.site_id) is None:
+            return 404, {"message": "Swap request not found"}
+
+        if not swap_request.can_move_to(SwapRequest.Status.APPROVED):
+            return 400, {"message": "This swap can only be approved after the colleague accepts it"}
+
+        if not schedule.is_active or schedule.start_time <= timezone.now():
+            return 400, {"message": "This shift has already started or was cancelled"}
+
+        if not ScheduleLinks.objects.filter(schedule=schedule, user=swap_request.from_user).exists():
+            return 400, {"message": f"{swap_request.from_user.name} is no longer on this shift"}
+
+        if ScheduleLinks.objects.filter(schedule=schedule, user=swap_request.to_user).exists():
+            return 400, {"message": f"{swap_request.to_user.name} is already on this shift"}
+
+        clash = (
+            Schedule.objects.filter(
+                assignments__user=swap_request.to_user,
+                is_active=True,
+                start_time__lt=schedule.end_time,
+                end_time__gt=schedule.start_time,
+            )
+            .exclude(id=schedule.id)
+            .exists()
+        )
+        if clash:
+            return 400, {"message": f"{swap_request.to_user.name} now has another shift at that time"}
+
+        ScheduleLinks.objects.filter(schedule=schedule, user=swap_request.from_user).delete()
+        ScheduleLinks.objects.create(schedule=schedule, user=swap_request.to_user, assigned_by=user)
+
+        swap_request.status = SwapRequest.Status.APPROVED
+        swap_request.decided_by = user
+        swap_request.save(update_fields=["status", "decided_by", "updated_at"])
+
+    start = timezone.localtime(schedule.start_time)
+    notify(
+        user=swap_request.from_user,
+        type=Notification.types.SWAP_APPROVED,
+        title="Swap approved",
+        message=f"You're off {schedule.name} on {start:%a %d %b, %H:%M}. {swap_request.to_user.name} is covering it.",
+    )
+    notify(
+        user=swap_request.to_user,
+        type=Notification.types.SWAP_APPROVED,
+        title="Swap approved",
+        message=f"You're now on {schedule.name} at {schedule.site.name} on {start:%a %d %b, %H:%M}.",
+    )
+
+    return 200, swap_request
+
+@router.post(
+    "/shifts/{swap_request_id}/reject",
+    response={200: SwapRequestSchemaOut, 400: MessageSchema, 404: MessageSchema},
+    auth=[SupervisorOnly()],
+)
+def reject_swap_request(request, swap_request_id: UUID):
+    user = request.auth
+
+    with transaction.atomic():
+        swap_request = (
+            SwapRequest.objects.select_for_update()
+            .filter(id=swap_request_id)
+            .first()
+        )
+        if swap_request is None:
+            return 404, {"message": "Swap request not found"}
+
+        schedule = swap_request.schedule
+        if operator_site(user, schedule.site_id) is None:
+            return 404, {"message": "Swap request not found"}
+
+        if not swap_request.can_move_to(SwapRequest.Status.REJECTED):
+            return 400, {"message": "This swap can only be rejected after the colleague accepts it"}
+
+        swap_request.status = SwapRequest.Status.REJECTED
+        swap_request.decided_by = user
+        swap_request.save(update_fields=["status", "decided_by", "updated_at"])
+
+    start = timezone.localtime(schedule.start_time)
+    message = f"The swap for {schedule.name} on {start:%a %d %b, %H:%M} was not approved."
+    notify(
+        user=swap_request.from_user,
+        type=Notification.types.SWAP_REJECTED,
+        title="Swap rejected",
+        message=f"{message} You're still on this shift.",
+    )
+    notify(
+        user=swap_request.to_user,
+        type=Notification.types.SWAP_REJECTED,
+        title="Swap rejected",
+        message=f"{message} You don't need to cover it.",
+    )
+
+    return 200, swap_request
+
+# "access": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiI1MGUwMmEzNS1hZTdkLTQyYzAtODE3NC0xY2FmNTVkNGYzNmYiLCJ0b2tlbl90eXBlIjoiYWNjZXNzIiwidmVyIjowLCJpYXQiOjE3OTQzNDM4MzYsImV4cCI6MTc5NTI0MzgzNn0.nocp9qxfpZOkYRnrqz4k8_crsxXYxbmcnLkXwWPVxcg"
+
 # 94e5015b-7ba1-4f16-aeac-6b6ad921603e
 # 50e02a35-ae7d-42c0-8174-1caf55d4f36f
