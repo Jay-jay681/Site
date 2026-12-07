@@ -9,6 +9,8 @@ from certifications.schema import acceptIn, CertificationSchemaOut, MessageSchem
 from core.permissions import platformAdminOnly , SupervisorOnly, WorkerOnly
 from uuid import UUID
 from django.utils import timezone
+from notifications.models import Notification
+from notifications.services import notify
 
 router = Router(tags=["Certifications"])
 
@@ -106,21 +108,32 @@ def get_certificate_responses(
 )
 def certificate_response_accept(request, certificate_response_id: UUID):
     user = request.auth
-    
+
     with transaction.atomic():
-        certificate = CertificationResponse.objects.select_for_update().filter(
-            id=certificate_response_id , certification__organisation=user.organisation , status= CertificationResponse.Status.PENDING,
-        ).first()
-        
-            
+        certificate = (
+            CertificationResponse.objects.select_for_update()
+            .select_related("certification", "name")
+            .filter(
+                id=certificate_response_id,
+                certification__organisation=user.organisation,
+                status=CertificationResponse.Status.PENDING,
+            )
+            .first()
+        )
         if certificate is None:
             return 404, {"message": "Certification not found"}
 
-            
         certificate.status = CertificationResponse.Status.APPROVED
-        certificate.save()
-        
-    return 200 ,{"message": "status updated"}
+        certificate.save(update_fields=["status"])
+
+    notify(
+        user=certificate.name,
+        type=Notification.types.CERT_APPROVED,
+        title="Certificate approved",
+        message=f"Your {certificate.certification.name} certificate has been approved.",
+    )
+
+    return 200, {"message": "status updated"}
     
 @router.post(
     "/certificate-response/{certificate_response_id}/reject-admin",
@@ -129,21 +142,32 @@ def certificate_response_accept(request, certificate_response_id: UUID):
 )
 def certificate_response_reject(request, certificate_response_id: UUID):
     user = request.auth
-    
+
     with transaction.atomic():
-        certificate = CertificationResponse.objects.select_for_update().filter(
-            id=certificate_response_id , certification__organisation=user.organisation , status= CertificationResponse.Status.PENDING,
-        ).first()
-        
-            
+        certificate = (
+            CertificationResponse.objects.select_for_update()
+            .select_related("certification", "name")
+            .filter(
+                id=certificate_response_id,
+                certification__organisation=user.organisation,
+                status=CertificationResponse.Status.PENDING,
+            )
+            .first()
+        )
         if certificate is None:
             return 404, {"message": "Certification not found"}
 
-            
         certificate.status = CertificationResponse.Status.REJECTED
-        certificate.save()
-        
-    return 200 ,{"message": "status updated"}
+        certificate.save(update_fields=["status"])
+
+    notify(
+        user=certificate.name,
+        type=Notification.types.CERT_REJECTED,
+        title="Certificate rejected",
+        message=f"Your {certificate.certification.name} certificate was rejected. Please check it and submit again.",
+    )
+
+    return 200, {"message": "status updated"}
 
 @router.get("/suggest/certifications", response=list[str], auth=platformAdminOnly())
 def suggest_certifications(request, q: str):

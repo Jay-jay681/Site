@@ -34,6 +34,9 @@ INSTALLED_APPS = [
     'certifications',
     'scheduling',
     'silk',
+    'reports',
+    'notifications',
+    'messaging',
 ]
 
 MIDDLEWARE = [

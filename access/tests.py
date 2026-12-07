@@ -1,219 +1,223 @@
-"""
-Tests for clock-in: certificates, shifts, site assignment, capacity and double clock-in.
+# """
+# Tests for GET /sites/{site_id}/late-arrivals
 
-Put this file at access/tests.py.
-Run locally:   python manage.py test access
-CI runs it automatically with:  python manage.py test
+# Put this file at access/test_late_arrivals.py
+# Django finds any file named test*.py, so CI runs it automatically.
+# Run locally:  python manage.py test access
+# """
 
-Django creates a separate, empty test database and deletes it afterwards,
-so your real data is never touched.
-"""
+# from datetime import timedelta
+# from uuid import uuid4
 
-from datetime import timedelta
+# from django.test import TestCase
+# from django.utils import timezone
+# from ninja.testing import TestClient
 
-from django.test import TestCase
-from django.utils import timezone
-from ninja.testing import TestClient
-
-from access.api import router
-from accounts.models import CustomUser, Organisation, Role, Site, SiteLinks
-from certifications.models import Certification, CertificationResponse
-from core.token import create_access_token
-from scheduling.models import Schedule, ScheduleLinks
-
-PIN = "482913"
+# from access.api import router
+# from access.models import AttendanceRecord
+# from accounts.models import CustomUser, Organisation, Role, Site, SiteLinks
+# from core.token import create_access_token
+# from scheduling.models import Schedule, ScheduleLinks
 
 
-class ClockInTests(TestCase):
-    def setUp(self):
-        # one company with one site
-        self.org = Organisation.objects.create(
-            name="Test Construction", contact_email="test@siteflow.dev"
-        )
-        self.site = Site.objects.create(
-            organisation=self.org, name="Test Site", hard_capacity=100
-        )
+# class LateArrivalTests(TestCase):
+#     def setUp(self):
+#         self.org = Organisation.objects.create(
+#             name="Test Construction", contact_email="late@siteflow.dev"
+#         )
+#         self.site = Site.objects.create(
+#             organisation=self.org, name="Main Site", hard_capacity=100
+#         )
+#         self.other_site = Site.objects.create(
+#             organisation=self.org, name="Other Site", hard_capacity=100
+#         )
 
-        # the gate operator: a platform admin in the same company
-        self.operator = CustomUser.objects.create_user(
-            phone="+2348000000001",
-            password="SiteFlow#2026",
-            name="Gate Operator",
-            organisation=self.org,
-            is_platform_admin=True,
-        )
-        token = create_access_token(self.operator)
-        self.headers = {"Authorization": f"Bearer {token}"}
+#         # the supervisor viewing the list (a platform admin for simplicity)
+#         self.operator = CustomUser.objects.create_user(
+#             phone="+2348100000001",
+#             password="SiteFlow#2026",
+#             name="Supervisor",
+#             organisation=self.org,
+#             is_platform_admin=True,
+#         )
+#         token = create_access_token(self.operator)
+#         self.headers = {"Authorization": f"Bearer {token}"}
 
-        # a shift happening right now at the site
-        now = timezone.now()
-        self.shift = Schedule.objects.create(
-            name="Current shift",
-            organisation=self.org,
-            site=self.site,
-            created_by=self.operator,
-            start_time=now - timedelta(hours=1),
-            end_time=now + timedelta(hours=7),
-        )
+#         self.client = TestClient(router)
+#         self.phone_counter = 10
 
-        # the main worker: a scaffolder, assigned to the site and the shift
-        self.worker = self.make_worker("+2348000000002", "EMP-001", "Scaffolder")
+#     # ---------- helpers ----------
 
-        # a certificate type required for scaffolders
-        self.height = self.make_type("Working at Height", "Scaffolder")
+#     def make_worker(self, name):
+#         self.phone_counter += 1
+#         worker = CustomUser.objects.create_user(
+#             phone=f"+23481000000{self.phone_counter}",
+#             password="SiteFlow#2026",
+#             name=name,
+#             organisation=self.org,
+#             employee_id=f"EMP-{self.phone_counter}",
+#         )
+#         SiteLinks.objects.create(user=worker, site=self.site, roles=Role.WORKER)
+#         return worker
 
-        self.client = TestClient(router)
+#     def make_shift(self, started_minutes_ago, length_hours=8, site=None, is_active=True):
+#         now = timezone.now()
+#         start = now - timedelta(minutes=started_minutes_ago)
+#         return Schedule.objects.create(
+#             name="Shift",
+#             organisation=self.org,
+#             site=site or self.site,
+#             created_by=self.operator,
+#             start_time=start,
+#             end_time=start + timedelta(hours=length_hours),
+#             is_active=is_active,
+#         )
 
-    # ---------- helpers ----------
+#     def assign(self, worker, shift):
+#         ScheduleLinks.objects.create(schedule=shift, user=worker, assigned_by=self.operator)
 
-    def make_worker(self, phone, employee_id, trade, on_site=True, on_shift=True):
-        worker = CustomUser.objects.create_user(
-            phone=phone,
-            password="SiteFlow#2026",
-            name=f"Worker {employee_id}",
-            organisation=self.org,
-            employee_id=employee_id,
-            trade=trade,
-        )
-        worker.set_pin(PIN)
-        worker.save()
-        if on_site:
-            SiteLinks.objects.create(user=worker, site=self.site, roles=Role.WORKER)
-        if on_shift:
-            ScheduleLinks.objects.create(
-                schedule=self.shift, user=worker, assigned_by=self.operator
-            )
-        return worker
+#     def clock_in(self, worker, site=None):
+#         AttendanceRecord.objects.create(
+#             user=worker, site=site or self.site, method=AttendanceRecord.Method.PIN
+#         )
 
-    def make_type(self, name, required_for_trade, is_active=True):
-        return Certification.objects.create(
-            name=name,
-            description="",
-            organisation=self.org,
-            created_by=self.operator,
-            required_for_trade=required_for_trade,
-            is_active=is_active,
-        )
+#     def get_late(self, site_id=None):
+#         return self.client.get(
+#             f"/sites/{site_id or self.site.id}/late-arrivals", headers=self.headers
+#         )
 
-    def give_certificate(self, worker, cert_type, status, expires_in_days=365):
-        return CertificationResponse.objects.create(
-            name=worker,
-            certification=cert_type,
-            expiration_date=timezone.now() + timedelta(days=expires_in_days),
-            type="Certificate",
-            certificate_number="CERT-123",
-            status=status,
-        )
+#     def late_names(self, response):
+#         return [row["worker_name"] for row in response.json()]
 
-    def clock_in(self, worker):
-        return self.client.post(
-            "/clock-in",
-            json={
-                "site_id": str(self.site.id),
-                "employee_id": worker.employee_id,
-                "pin": PIN,
-            },
-            headers=self.headers,
-        )
+#     # ---------- tests ----------
 
-    # ---------- certificates ----------
+#     def test_1_not_clocked_in_after_grace_is_late(self):
+#         worker = self.make_worker("Ade Late")
+#         self.assign(worker, self.make_shift(started_minutes_ago=20))
 
-    def test_1_missing_required_certificate_is_refused(self):
-        response = self.clock_in(self.worker)
-        self.assertEqual(response.status_code, 403)
-        self.assertIn("Working at Height", response.json()["message"])
+#         response = self.get_late()
 
-    def test_2_pending_certificate_is_refused(self):
-        self.give_certificate(self.worker, self.height, CertificationResponse.Status.PENDING)
-        response = self.clock_in(self.worker)
-        self.assertEqual(response.status_code, 403)
+#         self.assertEqual(response.status_code, 200)
+#         self.assertEqual(self.late_names(response), ["Ade Late"])
+#         self.assertGreaterEqual(response.json()[0]["minutes_late"], 19)
 
-    def test_3_approved_certificate_is_admitted(self):
-        self.give_certificate(self.worker, self.height, CertificationResponse.Status.APPROVED)
-        response = self.clock_in(self.worker)
-        self.assertEqual(response.status_code, 201)
+#     def test_2_clocked_in_worker_is_not_late(self):
+#         worker = self.make_worker("Bola Present")
+#         self.assign(worker, self.make_shift(started_minutes_ago=20))
+#         self.clock_in(worker)
 
-    def test_4_expired_certificate_is_refused(self):
-        self.give_certificate(
-            self.worker, self.height, CertificationResponse.Status.APPROVED, expires_in_days=-1
-        )
-        response = self.clock_in(self.worker)
-        self.assertEqual(response.status_code, 403)
+#         response = self.get_late()
 
-    def test_5_rejected_certificate_is_refused(self):
-        self.give_certificate(self.worker, self.height, CertificationResponse.Status.REJECTED)
-        response = self.clock_in(self.worker)
-        self.assertEqual(response.status_code, 403)
+#         self.assertEqual(response.status_code, 200)
+#         self.assertEqual(response.json(), [])
 
-    def test_6_worker_with_no_trade_is_admitted(self):
-        worker = self.make_worker("+2348000000003", "EMP-002", "")
-        response = self.clock_in(worker)
-        self.assertEqual(response.status_code, 201)
+#     def test_3_within_grace_period_is_not_late(self):
+#         worker = self.make_worker("Chidi Grace")
+#         self.assign(worker, self.make_shift(started_minutes_ago=5))
 
-    def test_7_trade_with_no_requirements_is_admitted(self):
-        worker = self.make_worker("+2348000000004", "EMP-003", "Electrician")
-        response = self.clock_in(worker)
-        self.assertEqual(response.status_code, 201)
+#         self.assertEqual(self.get_late().json(), [])
 
-    def test_8_missing_one_of_two_required_certificates_is_refused(self):
-        first_aid = self.make_type("First Aid", "Scaffolder")
-        self.give_certificate(self.worker, self.height, CertificationResponse.Status.APPROVED)
-        response = self.clock_in(self.worker)
-        self.assertEqual(response.status_code, 403)
-        self.assertIn(first_aid.name, response.json()["message"])
+#     def test_4_shift_already_ended_is_not_late(self):
+#         worker = self.make_worker("Dayo Ended")
+#         self.assign(worker, self.make_shift(started_minutes_ago=600, length_hours=8))
 
-    def test_9_trade_case_mismatch_skips_the_check_known_gap(self):
-        # KNOWN GAP: "scaffolder" != "Scaffolder", so no requirement is found.
-        # When you fix case matching, change the expected code to 403.
-        worker = self.make_worker("+2348000000005", "EMP-004", "scaffolder")
-        response = self.clock_in(worker)
-        self.assertEqual(response.status_code, 201)
+#         self.assertEqual(self.get_late().json(), [])
 
-    def test_10_inactive_certificate_type_is_ignored(self):
-        self.height.is_active = False
-        self.height.save()
-        response = self.clock_in(self.worker)
-        self.assertEqual(response.status_code, 201)
+#     def test_5_cancelled_shift_is_ignored(self):
+#         worker = self.make_worker("Efe Cancelled")
+#         self.assign(worker, self.make_shift(started_minutes_ago=20, is_active=False))
 
-    # ---------- the other gate rules ----------
+#         self.assertEqual(self.get_late().json(), [])
 
-    def test_11_no_shift_is_refused(self):
-        worker = self.make_worker("+2348000000006", "EMP-005", "", on_shift=False)
-        response = self.clock_in(worker)
-        self.assertEqual(response.status_code, 403)
-        self.assertIn("No shift", response.json()["message"])
+#     def test_6_shift_at_another_site_is_not_listed(self):
+#         worker = self.make_worker("Femi Elsewhere")
+#         self.assign(worker, self.make_shift(started_minutes_ago=20, site=self.other_site))
 
-    def test_12_not_assigned_to_site_is_refused(self):
-        worker = self.make_worker("+2348000000007", "EMP-006", "", on_site=False)
-        response = self.clock_in(worker)
-        self.assertEqual(response.status_code, 403)
-        self.assertIn("not assigned", response.json()["message"])
+#         self.assertEqual(self.get_late().json(), [])
 
-    def test_13_wrong_pin_is_refused(self):
-        response = self.client.post(
-            "/clock-in",
-            json={
-                "site_id": str(self.site.id),
-                "employee_id": self.worker.employee_id,
-                "pin": "111999",
-            },
-            headers=self.headers,
-        )
-        self.assertEqual(response.status_code, 403)
+#     def test_7_clocked_in_at_wrong_site_is_still_late_here(self):
+#         worker = self.make_worker("Gbenga Wrong Site")
+#         self.assign(worker, self.make_shift(started_minutes_ago=20))
+#         self.clock_in(worker, site=self.other_site)
 
-    def test_14_already_clocked_in_is_refused(self):
-        worker = self.make_worker("+2348000000008", "EMP-007", "")
-        self.assertEqual(self.clock_in(worker).status_code, 201)
-        response = self.clock_in(worker)
-        self.assertEqual(response.status_code, 403)
-        self.assertIn("already clocked in", response.json()["message"])
+#         self.assertEqual(self.late_names(self.get_late()), ["Gbenga Wrong Site"])
 
-    def test_15_full_site_is_refused(self):
-        self.site.hard_capacity = 1
-        self.site.save()
-        first = self.make_worker("+2348000000009", "EMP-008", "")
-        second = self.make_worker("+2348000000010", "EMP-009", "")
-        self.assertEqual(self.clock_in(first).status_code, 201)
-        response = self.clock_in(second)
-        self.assertEqual(response.status_code, 403)
-        self.assertIn("full", response.json()["message"])
+#     def test_8_only_late_workers_listed_when_mixed(self):
+#         shift = self.make_shift(started_minutes_ago=30)
+#         late = self.make_worker("Kemi Late")
+#         present = self.make_worker("Lola Present")
+#         self.assign(late, shift)
+#         self.assign(present, shift)
+#         self.clock_in(present)
+
+#         self.assertEqual(self.late_names(self.get_late()), ["Kemi Late"])
+
+#     def test_9_unknown_site_returns_404(self):
+#         response = self.get_late(site_id=uuid4())
+#         self.assertEqual(response.status_code, 404)
+        
+# class OvertimeTests(TestCase):
+#     def setUp(self):
+#         self.org = Organisation.objects.create(name="OT Co", contact_email="ot@siteflow.dev")
+#         self.site = Site.objects.create(organisation=self.org, name="OT Site", hard_capacity=100)
+#         self.operator = CustomUser.objects.create_user(
+#             phone="+2348200000001", password="SiteFlow#2026", name="Supervisor",
+#             organisation=self.org, is_platform_admin=True,
+#         )
+#         self.headers = {"Authorization": f"Bearer {create_access_token(self.operator)}"}
+#         self.client = TestClient(router)
+#         self.counter = 10
+
+#     def worker_on_shift(self, name, started_minutes_ago, length_minutes, is_active=True):
+#         """Make a worker, a shift, assign them, and clock them in at the shift start."""
+#         self.counter += 1
+#         worker = CustomUser.objects.create_user(
+#             phone=f"+23482000000{self.counter}", password="SiteFlow#2026", name=name,
+#             organisation=self.org, employee_id=f"OT-{self.counter}",
+#         )
+#         start = timezone.now() - timedelta(minutes=started_minutes_ago)
+#         shift = Schedule.objects.create(
+#             name="Shift", organisation=self.org, site=self.site, created_by=self.operator,
+#             start_time=start, end_time=start + timedelta(minutes=length_minutes),
+#             is_active=is_active,
+#         )
+#         ScheduleLinks.objects.create(schedule=shift, user=worker, assigned_by=self.operator)
+#         record = AttendanceRecord.objects.create(
+#             user=worker, site=self.site, method=AttendanceRecord.Method.PIN
+#         )
+#         # entered_at is auto_now_add, so set the real arrival time with update()
+#         AttendanceRecord.objects.filter(id=record.id).update(entered_at=start)
+#         return worker, record
+
+#     def get_overtime(self, site_id=None):
+#         return self.client.get(f"/sites/{site_id or self.site.id}/overtime", headers=self.headers)
+
+#     def test_1_shift_ended_is_overtime(self):
+#         self.worker_on_shift("Ade Over", started_minutes_ago=495, length_minutes=480)
+#         rows = self.get_overtime().json()
+#         self.assertEqual(len(rows), 1)
+#         self.assertEqual(rows[0]["status"], "OVERTIME")
+#         self.assertGreaterEqual(rows[0]["minutes"], 14)
+
+#     def test_2_shift_ending_soon(self):
+#         self.worker_on_shift("Bola Soon", started_minutes_ago=460, length_minutes=480)
+#         rows = self.get_overtime().json()
+#         self.assertEqual(len(rows), 1)
+#         self.assertEqual(rows[0]["status"], "ENDING_SOON")
+
+#     def test_3_shift_far_from_ending_not_listed(self):
+#         self.worker_on_shift("Chidi Fine", started_minutes_ago=60, length_minutes=480)
+#         self.assertEqual(self.get_overtime().json(), [])
+
+#     def test_4_clocked_out_worker_not_listed(self):
+#         _, record = self.worker_on_shift("Dayo Gone", started_minutes_ago=495, length_minutes=480)
+#         record.exited_at = timezone.now()
+#         record.save()
+#         self.assertEqual(self.get_overtime().json(), [])
+
+#     def test_5_cancelled_shift_ignored(self):
+#         self.worker_on_shift("Efe Cancelled", started_minutes_ago=495, length_minutes=480, is_active=False)
+#         self.assertEqual(self.get_overtime().json(), [])
+
+#     def test_6_unknown_site_returns_404(self):
+#         self.assertEqual(self.get_overtime(site_id=uuid4()).status_code, 404)

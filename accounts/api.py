@@ -13,6 +13,8 @@ from core.permissions import allowed_roles, allowed_sites
 from django.contrib.auth.password_validation import validate_password
 from .utils import is_weak_pin
 from access.models import AttendanceRecord
+from notifications.models import Notification
+from notifications.services import notify
 
 
 # router = Router(tags="Accounts")
@@ -126,7 +128,7 @@ def send_invite(request, payload: Invite):
     
 @router.post(
     "/invites/accept",
-    response={200: MessageSchema, 400: MessageSchema, 404: MessageSchema},
+    response={200: LoginOut, 400: MessageSchema, 404: MessageSchema},
 )
 def accept_invite(request, payload: InviteAccept):
     try:
@@ -150,7 +152,6 @@ def accept_invite(request, payload: InviteAccept):
                 password=payload.password,
                 name=invite.name,
                 email=invite.email,
-                role=invite.role,
                 trade=invite.trade,
                 employee_id=invite.employee_id,
                 organisation=invite.organisation,
@@ -161,9 +162,22 @@ def accept_invite(request, payload: InviteAccept):
             invite.accepted_user = user
             invite.accepted_at = timezone.now()
             invite.save(update_fields=["status", "accepted_user", "accepted_at"])
-    except IntegrityError:
-                return 400, {"message": "An account with this phone number already exists"}
+            
+    except IntegrityError as e:
+        print("REAL ERROR:", e)
+        return 400, {"message": "An account with this phone number already exists"}
+    # except IntegrityError:
+    #             return 400, {"message": "An account with this phone number already exists"}
 
+    joined_as = invite.get_role_display()
+    where = f" at {invite.sites.name}" if invite.sites else ""
+    notify(
+        user=invite.invited_by,
+        type=Notification.types.INVITE_ACCEPTED,
+        title="Invitation accepted",
+        message=f"{user.name} accepted your invitation and joined as {joined_as}{where}.",
+    )
+    
     return 200, {
     "access": create_access_token(user),
     "refresh": create_refresh_token(user),
