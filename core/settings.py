@@ -36,6 +36,7 @@ INSTALLED_APPS = [
     'silk',
     'reports',
     'notifications',
+    'messaging',
 ]
 
 MIDDLEWARE = [
