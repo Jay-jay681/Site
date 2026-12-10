@@ -19,6 +19,9 @@ DEBUG = os.getenv("DJANGO_DEBUG" , "0") == "1"
 
 ALLOWED_HOSTS = os.getenv("DJANGO_ALLOWED_HOSTS", "").split(",")
 
+# Where the web app lives. Invite links point here, e.g. https://app.example.com/invite?token=...
+FRONTEND_URL = os.getenv("FRONTEND_URL", "http://localhost:3000").rstrip("/")
+
 
 # Application definition
 

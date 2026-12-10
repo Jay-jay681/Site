@@ -14,6 +14,12 @@ from accounts.models import CustomUser, Role, SiteLinks
 from core.permissions import WorkerOnly, siteadminOnly , platformAdminOnly
 from .models import Schedule, ScheduleLinks, SwapRequest
 from .schema import SwapRequestSchemaOut, SwapRequestSchemaIn, ScheduleLinksSchemaIn, ScheduleSchemaIn, mySchedule,ScheduleSchemaOut, MessageSchema, scheduleLinksSchemaOut
+from .schema import ShiftCandidateOut
+from datetime import datetime
+from typing import Optional
+from django.db.models import Count, Q
+from accounts.access.bodycode import managed_sites
+from core.authentication import JwtAuth
 from access.models import AttendanceRecord
 from django.utils import timezone
 
@@ -463,3 +469,122 @@ def reject_swap_request(request, swap_request_id: UUID):
 
 # 94e5015b-7ba1-4f16-aeac-6b6ad921603e
 # 50e02a35-ae7d-42c0-8174-1caf55d4f36f
+
+
+# ---------- Lists and helpers the web app needs ----------
+
+@router.get("/sites/{site_id}/shifts", response={200: list[ScheduleSchemaOut], 404: MessageSchema}, auth=SupervisorOnly())
+def list_site_shifts(request, site_id: UUID, start: Optional[datetime] = None, end: Optional[datetime] = None):
+    """Shifts that start between start and end (the app sends one day). Defaults to today."""
+    site = operator_site(request.auth, site_id)
+    if site is None:
+        return 404, {"message": "Site not found"}
+
+    if start is None or end is None:
+        today = timezone.localdate()
+        start = timezone.make_aware(datetime.combine(today, datetime.min.time()))
+        end = start + timedelta(days=1)
+
+    shifts = (
+        Schedule.objects.filter(site=site, is_active=True, start_time__gte=start, start_time__lt=end)
+        .select_related("organisation", "site", "created_by")
+        .annotate(assigned_count=Count("assignments"))
+        .order_by("start_time")
+    )
+    return 200, shifts
+
+
+@router.get("/shifts/{schedule_id}/detail", response={200: ScheduleSchemaOut, 404: MessageSchema}, auth=SupervisorOnly())
+def shift_detail(request, schedule_id: UUID):
+    schedule = (
+        Schedule.objects.filter(id=schedule_id, site__in=managed_sites(request.auth))
+        .select_related("organisation", "site", "created_by")
+        .annotate(assigned_count=Count("assignments"))
+        .first()
+    )
+    if schedule is None:
+        return 404, {"message": "Schedule not found"}
+    return 200, schedule
+
+
+def _candidates(schedule, exclude_user_ids, q=None):
+    """People linked to the shift's site, with a reason if they already work at that time."""
+    links = (
+        SiteLinks.objects.filter(site=schedule.site, is_active=True, user__is_active=True)
+        .exclude(user_id__in=exclude_user_ids)
+        .select_related("user")
+        .order_by("user__name")
+    )
+    if q:
+        q = q.strip()
+        links = links.filter(Q(user__name__icontains=q) | Q(user__employee_id__icontains=q))
+
+    people = {}
+    for link in links[:50]:
+        people.setdefault(link.user_id, link.user)
+
+    clashes = (
+        ScheduleLinks.objects.filter(
+            user_id__in=people.keys(),
+            schedule__is_active=True,
+            schedule__start_time__lt=schedule.end_time,
+            schedule__end_time__gt=schedule.start_time,
+        )
+        .exclude(schedule=schedule)
+        .select_related("schedule")
+    )
+    busy = {}
+    for link in clashes:
+        s, e = timezone.localtime(link.schedule.start_time), timezone.localtime(link.schedule.end_time)
+        busy[link.user_id] = f"Already on {s:%H:%M} – {e:%H:%M} (overlaps)"
+
+    return [
+        {"user_id": u.id, "name": u.name, "employee_id": u.employee_id, "trade": u.trade, "busy": busy.get(u.id)}
+        for u in people.values()
+    ]
+
+
+@router.get("/shifts/{schedule_id}/candidates", response={200: list[ShiftCandidateOut], 404: MessageSchema}, auth=[siteadminOnly(), platformAdminOnly()])
+def shift_candidates(request, schedule_id: UUID, q: str = ""):
+    """Search box on the shift page: who can be added, and who is busy."""
+    schedule = Schedule.objects.filter(
+        id=schedule_id, is_active=True, site__in=managed_sites(request.auth)
+    ).select_related("site").first()
+    if schedule is None:
+        return 404, {"message": "Schedule not found"}
+
+    assigned = schedule.assignments.values_list("user_id", flat=True)
+    return 200, _candidates(schedule, assigned, q)
+
+
+@router.get("/shifts/{schedule_id}/swap-candidates", response={200: list[ShiftCandidateOut], 404: MessageSchema}, auth=WorkerOnly())
+def swap_candidates(request, schedule_id: UUID):
+    """Colleagues at the same site who could take over my shift."""
+    user = request.auth
+    schedule = Schedule.objects.filter(
+        id=schedule_id, is_active=True, assignments__user=user
+    ).select_related("site").first()
+    if schedule is None:
+        return 404, {"message": "You are not assigned to this shift"}
+
+    assigned = schedule.assignments.values_list("user_id", flat=True)
+    return 200, _candidates(schedule, assigned)
+
+
+def _swaps():
+    return SwapRequest.objects.select_related("schedule__site", "from_user", "to_user").order_by("-created_at")
+
+
+@router.get("/my-swaps", response={200: list[SwapRequestSchemaOut]}, auth=JwtAuth())
+def my_swaps(request):
+    """Swaps I asked for (sent) and swaps colleagues asked me for (received)."""
+    user = request.auth
+    return 200, _swaps().filter(Q(from_user=user) | Q(to_user=user))[:50]
+
+
+@router.get("/swaps/to-approve", response={200: list[SwapRequestSchemaOut]}, auth=SupervisorOnly())
+def swaps_to_approve(request):
+    """Swaps both workers agreed on, at sites I run, waiting for a supervisor."""
+    return 200, _swaps().filter(
+        status=SwapRequest.Status.ACCEPTED, schedule__site__in=managed_sites(request.auth)
+    )

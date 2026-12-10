@@ -7,6 +7,7 @@ from accounts.models import CustomUser
 from certifications.models import Certification ,CertificationResponse
 from certifications.schema import acceptIn, CertificationSchemaOut, MessageSchema, CertificationSchemaIn , CertifiactionResponseSchemaIn, CertifiactionResponseSchemaOut
 from core.permissions import platformAdminOnly , SupervisorOnly, WorkerOnly
+from core.authentication import JwtAuth
 from uuid import UUID
 from django.utils import timezone
 from notifications.models import Notification
@@ -69,7 +70,6 @@ def certificate_response(request, certificate_response_id: UUID, payload: Certif
         certificate_number=payload.certificate_number,
     )
     
-    print(certificate_responses.id)
 
     return 201, certificate_responses
 
@@ -86,7 +86,7 @@ def get_certificate_responses(
 
     responses = CertificationResponse.objects.filter(
         certification__organisation=user.organisation
-    ).select_related("certification", "name")
+    ).select_related("certification", "name").order_by("-created_at")
 
     if status:
         responses = responses.filter(status=status)
@@ -206,3 +206,19 @@ def suggest_workers(request, q: str):
 
     
 # eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiI1MGUwMmEzNS1hZTdkLTQyYzAtODE3NC0xY2FmNTVkNGYzNmYiLCJ0b2tlbl90eXBlIjoiYWNjZXNzIiwidmVyIjowLCJpYXQiOjE3OTI0NDY4NDMsImV4cCI6MTc5MzM0Njg0M30.3ZwkRyvzjt0JYojvRoTMKgzuSoToiwzjxf4-f166aU8
+
+
+@router.get("/certification-types", response=list[CertificationSchemaOut], auth=JwtAuth())
+def certification_types(request):
+    """Every active certificate type in my organisation. Workers need this to submit one."""
+    return Certification.objects.filter(
+        organisation=request.auth.organisation, is_active=True
+    ).select_related("organisation", "created_by").order_by("name")
+
+
+@router.get("/my-certificates", response=list[CertifiactionResponseSchemaOut], auth=JwtAuth())
+def my_certificates(request):
+    """Certificates I've submitted, newest first."""
+    return CertificationResponse.objects.filter(
+        name=request.auth, is_active=True
+    ).select_related("certification", "name").order_by("-created_at")

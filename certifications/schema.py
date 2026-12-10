@@ -11,6 +11,7 @@ class CertificationSchemaOut(InputSchema):
     id : UUID
     name: str
     description: str
+    required_for_trade: str
     organisation: str
     created_at: datetime
     created_by: str
@@ -34,14 +35,19 @@ class CertificationSchemaIn(InputSchema):
     
 
 class CertifiactionResponseSchemaIn(InputSchema):
-    name :str
+    # The worker is whoever is signed in, so `name` isn't needed any more (kept optional so old clients still work).
+    name : Optional[str] = None
     expiration_date :datetime
-    type : str 
+    type : str = ""
     certificate_number : str 
     
 class CertifiactionResponseSchemaOut(InputSchema):
+    # id: approve/reject need it to say which submission
+    id : UUID
     name :str
     certification :str
+    certification_id : UUID
+    submitted_at : datetime
     expiration_date :datetime
     type : str 
     status : str
@@ -54,6 +60,10 @@ class CertifiactionResponseSchemaOut(InputSchema):
     @staticmethod
     def resolve_name(obj):
         return obj.name.name
+
+    @staticmethod
+    def resolve_submitted_at(obj):
+        return obj.created_at
 
 class acceptIn(InputSchema):
     id : UUID

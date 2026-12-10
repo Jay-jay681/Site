@@ -2,7 +2,14 @@ from typing import List
 from uuid import UUID
 from django.utils import timezone
 from ninja import Router
+from datetime import timedelta
+
+from django.conf import settings
+from django.core.exceptions import ValidationError
+
 from .schema import SitesSchema,Profile, ChangePIN,PIN,Invite,InviteOut,InviteAccept, LoginOut , LoginSchema ,MessageSchema,RefreshIn, SiteOption,RoleOption, SitesSchemaOut
+from .schema import InviteListOut, InvitePreviewOut, SummaryOut, VerifyPasswordIn
+from accounts.access.bodycode import managed_sites
 from core.token import create_access_token , create_refresh_token ,decode
 from django.contrib.auth import authenticate
 from .models import CustomUser ,Invitation ,Role, SiteLinks , Site
@@ -39,11 +46,13 @@ def refreshToken(request, payload:RefreshIn):
     
     if results is None or results.get("token_type") != "refresh":
         return 401, {"message": "Invalid or expired refresh token"}
-    if results.get("ver") != user.token_version:
-        return 401, {"message": "Invalid or expired refresh token"}
+
     user = CustomUser.objects.filter(id=results.get("sub") , is_active=True).first()
-    
     if user is None:
+        return 401, {"message": "Invalid or expired refresh token"}
+
+    # Checked after we have the user: a "log out everywhere" bumps token_version.
+    if results.get("ver") != user.token_version:
         return 401, {"message": "Invalid or expired refresh token"}
 
     return 200, {
@@ -85,9 +94,6 @@ def invite_sites(request):
 )
 def send_invite(request, payload: Invite):
     user = request.auth
-    print("ROLE SENT:", repr(payload.role))
-    print("USER:", user.phone, "| ORG:", user.organisation)
-    print("ALLOWED:", [r.value for r in allowed_roles(user)])
 
     if payload.role not in allowed_roles(user):
         return 403, {"message": "You are not allowed to invite this role"}
@@ -122,8 +128,16 @@ def send_invite(request, payload: Invite):
     except IntegrityError:
         return 400, {"message": "A pending invitation already exists for this phone number"}
 
-    print(f"[DEV SMS] To {invite.phone}: http://127.0.0.1:8000/activate?token={raw_token}")
-    return 201, invite
+    # No SMS yet: the admin copies this link and sends it themselves.
+    invite_link = f"{settings.FRONTEND_URL}/invite?token={raw_token}"
+    return 201, {
+        "id": invite.id,
+        "name": invite.name,
+        "phone": invite.phone,
+        "role": invite.role,
+        "tokens_exp": invite.tokens_exp,
+        "invite_link": invite_link,
+    }
     
     
 @router.post(
@@ -133,8 +147,8 @@ def send_invite(request, payload: Invite):
 def accept_invite(request, payload: InviteAccept):
     try:
         validate_password(payload.password)
-    except ValueError as e:
-        return 400, {"message": "".join(e.messages)}
+    except ValidationError as e:
+        return 400, {"message": " ".join(e.messages)}
     
     token_hash = Invitation.hash_token(payload.token)
     
@@ -163,11 +177,8 @@ def accept_invite(request, payload: InviteAccept):
             invite.accepted_at = timezone.now()
             invite.save(update_fields=["status", "accepted_user", "accepted_at"])
             
-    except IntegrityError as e:
-        print("REAL ERROR:", e)
+    except IntegrityError:
         return 400, {"message": "An account with this phone number already exists"}
-    # except IntegrityError:
-    #             return 400, {"message": "An account with this phone number already exists"}
 
     joined_as = invite.get_role_display()
     where = f" at {invite.sites.name}" if invite.sites else ""
@@ -240,7 +251,9 @@ def profile(request):
 
 @router.post("/revoke", response ={200:MessageSchema},auth=JwtAuth())
 def revoke_token(request):
-    user = request.user
+    # Log out everywhere: every token made before now stops working.
+    request.user.revoke_all_tokens()
+    return 200, {"message": "Signed out on every device"}
     
     
 @router.post("/create-site", response={201 : SitesSchemaOut , 400 : MessageSchema, 403:MessageSchema}, auth= platformAdminOnly())
@@ -257,7 +270,8 @@ def create_site(request , payload:SitesSchema ):
                 address = payload.address , 
                 organisation = user.organisation,
                 hard_capacity = payload.hard_capacity,
-                timezone = payload.timezone,
+                # The column can't be empty: fall back to the model's default instead of crashing.
+                timezone = payload.timezone or Site._meta.get_field("timezone").default,
             )
             
     except IntegrityError:
@@ -292,7 +306,8 @@ def edit_site(request , site_id: UUID, payload:SitesSchema):
             site.address = payload.address
             site.organisation = user.organisation
             site.hard_capacity = payload.hard_capacity
-            site.timezone = payload.timezone
+            if payload.timezone:
+                site.timezone = payload.timezone
         
             site.save()
             
@@ -328,3 +343,87 @@ def deactivate_site(request , site_id: UUID):
 #   "access": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiI1MGUwMmEzNS1hZTdkLTQyYzAtODE3NC0xY2FmNTVkNGYzNmYiLCJ0b2tlbl90eXBlIjoiYWNjZXNzIiwidmVyIjowLCJpYXQiOjE3OTI0NDY4NDMsImV4cCI6MTc5MzM0Njg0M30.3ZwkRyvzjt0JYojvRoTMKgzuSoToiwzjxf4-f166aU8"
 # }
 # To +2348123456788: http://127.0.0.1:8000/activate?token=vzb-RjLhvzb7esD5tikO3GX81s2NDitxfHc8RXdIJ58
+
+
+@router.get("/invites", response={200: list[InviteListOut], 403: MessageSchema}, auth=JwtAuth())
+def list_invites(request):
+    """Invitations sent to the sites I can invite to (platform admins see the whole organisation)."""
+    user = request.auth
+    if not allowed_roles(user):
+        return 403, {"message": "You are not allowed to see invitations"}
+
+    invites = Invitation.objects.filter(organisation=user.organisation).select_related("sites")
+    if not user.is_platform_admin:
+        invites = invites.filter(sites__in=allowed_sites(user))
+    return 200, invites.order_by("-date_created")[:100]
+
+
+@router.get("/invites/preview", response={200: InvitePreviewOut, 400: MessageSchema, 404: MessageSchema})
+def preview_invite(request, token: str):
+    """Public: the invite page shows who invited you, where, and as what, before you set a password."""
+    invite = (
+        Invitation.objects.filter(token_hash=Invitation.hash_token(token))
+        .select_related("organisation", "sites")
+        .first()
+    )
+    if invite is None:
+        return 404, {"message": "Invalid invitation link"}
+    if not invite.is_usable():
+        return 400, {"message": "This invitation has expired or has already been used"}
+
+    return 200, {
+        "name": invite.name,
+        "organisation": invite.organisation.name,
+        "role": invite.role,
+        "role_label": invite.get_role_display(),
+        "site_name": invite.sites.name if invite.sites else None,
+        "site_address": invite.sites.address if invite.sites else None,
+    }
+
+
+@router.post("/auth/verify-password", response={200: MessageSchema, 400: MessageSchema}, auth=JwtAuth())
+def verify_password(request, payload: VerifyPasswordIn):
+    """Used to leave the gate kiosk: the signed-in supervisor types their password again."""
+    if not request.auth.check_password(payload.password):
+        return 400, {"message": "Incorrect password"}
+    return 200, {"message": "Password confirmed"}
+
+
+@router.get("/me/summary", response={200: SummaryOut}, auth=JwtAuth())
+def my_summary(request):
+    """The small numbers the app shows on badges, plus whether I'm on site right now."""
+    from certifications.models import CertificationResponse
+    from scheduling.models import SwapRequest
+
+    user = request.auth
+    soon = timezone.now() + timedelta(days=30)
+
+    on_site = (
+        AttendanceRecord.objects.filter(user=user, exited_at__isnull=True)
+        .select_related("site")
+        .first()
+    )
+
+    return 200, {
+        "unread_notifications": Notification.objects.filter(user=user, is_read=False).count(),
+        "swaps_waiting_for_me": SwapRequest.objects.filter(
+            to_user=user, status=SwapRequest.Status.REQUESTED
+        ).count(),
+        "swaps_to_approve": SwapRequest.objects.filter(
+            status=SwapRequest.Status.ACCEPTED, schedule__site__in=managed_sites(user)
+        ).count() if user.organisation_id else 0,
+        "certificates_to_review": CertificationResponse.objects.filter(
+            certification__organisation=user.organisation,
+            status=CertificationResponse.Status.PENDING,
+        ).count() if user.is_platform_admin else 0,
+        "certificates_expiring": CertificationResponse.objects.filter(
+            name=user,
+            status=CertificationResponse.Status.APPROVED,
+            expiration_date__lte=soon,
+        ).count(),
+        "on_site": {
+            "site_id": on_site.site_id,
+            "site_name": on_site.site.name,
+            "entered_at": on_site.entered_at,
+        } if on_site else None,
+    }

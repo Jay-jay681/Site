@@ -35,6 +35,7 @@ class MessageSchemaIn(InputSchema):
 
 class MessageSchemaOut(Schema):
     id: UUID
+    sender_id: UUID
     sender: str
     content: str
     created_at: datetime
@@ -65,6 +66,21 @@ class InboxSchemaOut(Schema):
     last_message: Optional[str] = None
     last_message_at: Optional[datetime] = None
     unread_count: int = 0
+    # False in a broadcast for anyone who isn't a manager: the app hides the message box.
+    can_post: bool = True
+    members: int = 0
+
+    @staticmethod
+    def resolve_can_post(obj, context):
+        user = context["request"].auth
+        for member in obj.members.all():
+            if member.user_id == user.id:
+                return member.can_post
+        return False
+
+    @staticmethod
+    def resolve_members(obj):
+        return len(obj.members.all())
 
     @staticmethod
     def resolve_name(obj, context):
