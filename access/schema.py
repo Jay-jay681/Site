@@ -19,6 +19,9 @@ class AttendanceRecordSchemaIn(Schema):
 class AttendanceRecordSchema(Schema):
     id: UUID
     user_name: str
+    # employee_id: the board's "close record" sends it back to /sites/{id}/close
+    employee_id: str
+    trade: str
     site_name: str
     method: str
     entered_at: datetime
@@ -27,6 +30,14 @@ class AttendanceRecordSchema(Schema):
     @staticmethod
     def resolve_user_name(obj):
         return obj.user.name
+
+    @staticmethod
+    def resolve_employee_id(obj):
+        return obj.user.employee_id
+
+    @staticmethod
+    def resolve_trade(obj):
+        return obj.user.trade
 
     @staticmethod
     def resolve_site_name(obj):

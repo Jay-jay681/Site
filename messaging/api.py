@@ -43,13 +43,14 @@ def direct_chat(request, payload:MessageSchemaIn , user_id:UUID):
         
         if conversation is None:
             conversation = Conversation.objects.create(
-            kind=Conversation.KIND.DIRECT,
-            organisation=user.organisation,
-            created_by=user
-        )
-        
-        conversation.members.create(user=user)
-        conversation.members.create(user=other_user)
+                kind=Conversation.KIND.DIRECT,
+                organisation=user.organisation,
+                created_by=user
+            )
+            # Only a brand-new chat needs members. (These two lines were outside the `if`, so the
+            # second message in an existing chat crashed on the one-member-per-chat constraint.)
+            conversation.members.create(user=user)
+            conversation.members.create(user=other_user)
         
         message = Message.objects.create(
             conversation=conversation,
@@ -60,7 +61,7 @@ def direct_chat(request, payload:MessageSchemaIn , user_id:UUID):
 
     return 201, message
 
-@router.get("/conversations/{conversation_id}/messages", response={200: list[MessageSchemaOut], 404: MessageSchema}, auth=JwtAuth())
+@router.get("/conversations/{conversation_id}/messages", response={200: list[MessageSchemaOut], 403: MessageSchema, 404: MessageSchema}, auth=JwtAuth())
 def get_messages(request, conversation_id: UUID):
     user = request.auth
     
@@ -83,7 +84,7 @@ def get_messages(request, conversation_id: UUID):
 def converstion_continuation(request, payload:MessageSchemaIn, conversation_id:UUID):
     user = request.user
     
-    member = ConversationMember.objects.filter(conversation_id = conversation_id , Conversation__is_active = True, user=user).select_related('conversation').first()
+    member = ConversationMember.objects.filter(conversation_id = conversation_id , conversation__is_active = True, user=user).select_related('conversation').first()
     
     if member is None:
         return 404, {'message': "No Chat found "}

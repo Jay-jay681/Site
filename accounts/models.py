@@ -205,7 +205,8 @@ class Invitation(models.Model):
     role = models.CharField(max_length=200, choices=Role)
     invited_by = models.ForeignKey("accounts.CustomUser",on_delete=models.PROTECT, related_name="invited_by_user")
     organisation =  models.ForeignKey(Organisation,on_delete=models.PROTECT, related_name="invited_to_organisation")
-    sites = models.ForeignKey(Site, on_delete=models.PROTECT, related_name="invited_to_site")
+    # Empty for platform admin invites (they cover every site). The CheckConstraint below enforces that.
+    sites = models.ForeignKey(Site, on_delete=models.PROTECT, related_name="invited_to_site", null=True, blank=True)
 
 # INVITED MORE DETAILS
     trade = models.CharField(max_length=200, blank=True)

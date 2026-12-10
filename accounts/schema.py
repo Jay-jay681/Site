@@ -1,7 +1,7 @@
 from datetime import datetime
 from typing import Optional
 from uuid import UUID
-from .models import SiteLinks
+from .models import Site, SiteLinks
 from ninja import Field, Schema
 
 
@@ -46,6 +46,55 @@ class InviteOut(Schema):
     phone: str
     role: str
     tokens_exp: datetime
+    # The link the person opens to create their account. Only returned once, when the invite is sent:
+    # the database keeps a hash of the token, never the token itself.
+    invite_link: str
+
+
+class InviteListOut(Schema):
+    id: UUID
+    name: str
+    phone: str
+    role: str
+    status: str
+    site: Optional[str] = None
+    sent_at: datetime
+
+    @staticmethod
+    def resolve_site(obj):
+        return obj.sites.name if obj.sites else None
+
+    @staticmethod
+    def resolve_sent_at(obj):
+        return obj.date_created
+
+
+class InvitePreviewOut(Schema):
+    name: str
+    organisation: str
+    role: str
+    role_label: str
+    site_name: Optional[str] = None
+    site_address: Optional[str] = None
+
+
+class VerifyPasswordIn(Schema):
+    password: str
+
+
+class OnSiteOut(Schema):
+    site_id: UUID
+    site_name: str
+    entered_at: datetime
+
+
+class SummaryOut(Schema):
+    unread_notifications: int
+    swaps_waiting_for_me: int
+    swaps_to_approve: int
+    certificates_to_review: int
+    certificates_expiring: int
+    on_site: Optional[OnSiteOut] = None
     
 class InviteAccept(Schema):
     token: str
@@ -89,6 +138,10 @@ class Profile(Schema):
 
     @staticmethod
     def resolve_sites(obj):
+        # Platform admins cover every active site in their organisation, even without a SiteLinks row.
+        if obj.is_platform_admin and obj.organisation_id:
+            sites = Site.objects.filter(organisation_id=obj.organisation_id, is_active=True).order_by("name")
+            return [{"site_id": s.id, "site_name": s.name, "role": "PLATFORMADMIN"} for s in sites]
         links = SiteLinks.objects.filter(
             user=obj, is_active=True, site__is_active=True
         ).select_related("site")
@@ -115,6 +168,11 @@ class SitesSchemaOut(Schema):
     @staticmethod
     def resolve_organisation(obj):
         return obj.organisation.name if obj.organisation else None
-    
-    
-# eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiI1MGUwMmEzNS1hZTdkLTQyYzAtODE3NC0xY2FmNTVkNGYzNmYiLCJ0b2tlbl90eXBlIjoiYWNjZXNzIiwidmVyIjowLCJpYXQiOjE3OTIyNjE0MDEsImV4cCI6MTc5MzE2MTQwMX0.4or8m-oqZmYl0wLaBXL576PaPrgkfgKFNdSGuSAZJoI
+
+
+class PersonOut(Schema):
+    """Someone in my organisation I can message."""
+    id: UUID
+    name: str
+    trade: str
+    employee_id: str
