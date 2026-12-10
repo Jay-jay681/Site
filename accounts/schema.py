@@ -168,5 +168,11 @@ class SitesSchemaOut(Schema):
     @staticmethod
     def resolve_organisation(obj):
         return obj.organisation.name if obj.organisation else None
-    
-    
+
+
+class PersonOut(Schema):
+    """Someone in my organisation I can message."""
+    id: UUID
+    name: str
+    trade: str
+    employee_id: str

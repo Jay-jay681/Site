@@ -8,7 +8,7 @@ from django.conf import settings
 from django.core.exceptions import ValidationError
 
 from .schema import SitesSchema,Profile, ChangePIN,PIN,Invite,InviteOut,InviteAccept, LoginOut , LoginSchema ,MessageSchema,RefreshIn, SiteOption,RoleOption, SitesSchemaOut
-from .schema import InviteListOut, InvitePreviewOut, SummaryOut, VerifyPasswordIn
+from .schema import InviteListOut, InvitePreviewOut, PersonOut, SummaryOut, VerifyPasswordIn
 from accounts.access.bodycode import managed_sites
 from core.token import create_access_token , create_refresh_token ,decode
 from django.contrib.auth import authenticate
@@ -427,3 +427,14 @@ def my_summary(request):
             "entered_at": on_site.entered_at,
         } if on_site else None,
     }
+
+
+@router.get("/people", response={200: list[PersonOut]}, auth=JwtAuth())
+def people(request, q: str = ""):
+    """People in my organisation (not me), for starting a chat. Search by name or employee ID."""
+    user = request.auth
+    found = CustomUser.objects.filter(organisation=user.organisation, is_active=True).exclude(id=user.id)
+    q = q.strip()
+    if q:
+        found = found.filter(name__icontains=q) | found.filter(employee_id__icontains=q)
+    return 200, found.order_by("name")[:30]

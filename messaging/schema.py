@@ -35,6 +35,8 @@ class MessageSchemaIn(InputSchema):
 
 class MessageSchemaOut(Schema):
     id: UUID
+    # Lets the app open the chat right after the first message creates it.
+    conversation_id: UUID
     sender_id: UUID
     sender: str
     content: str

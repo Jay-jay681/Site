@@ -89,3 +89,15 @@ class SummaryTests(ApiTestCase):
         data = self.get("/me/summary", self.worker).json()
         self.assertEqual(data["unread_notifications"], 1)
         self.assertIsNone(data["on_site"])
+
+
+class PeopleTests(ApiTestCase):
+    def test_people_in_my_org_only(self):
+        names = [p["name"] for p in self.get("/people?q=", self.worker).json()]
+        self.assertIn("Bisi Colleague", names)
+        self.assertNotIn("Tunde Worker", names)  # not me
+        self.assertNotIn("Out Sider", names)     # other organisation
+
+    def test_search(self):
+        names = [p["name"] for p in self.get("/people?q=bisi", self.worker).json()]
+        self.assertEqual(names, ["Bisi Colleague"])

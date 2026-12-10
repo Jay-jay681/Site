@@ -28,7 +28,7 @@ from notifications.services import notify, notify_many
 
 router = Router(tags=["Scheduling"])
 
-@router.post("/shifts/{site_id}", response={201: ScheduleSchemaOut, 400: MessageSchema} , auth =[siteadminOnly(), platformAdminOnly()])
+@router.post("/shifts/{site_id}", response={201: ScheduleSchemaOut, 400: MessageSchema, 404: MessageSchema} , auth =[siteadminOnly(), platformAdminOnly()])
 def create_schedule(request, payload: ScheduleSchemaIn , site_id: UUID):
     user = request.auth
     
